@@ -273,3 +273,21 @@ def test_packaging_is_code_not_claude(monkeypatch):
     assert growth._pick_tags(tags, "rubius", False, 5) == ["#Rubius"]
     assert growth._pick_tags(["#GTA6", "#ClipsDeTwitch"], "danirep", True, 6)[0] == "#DaniRep"  # always own tag
     assert growth._undated("Quedan 4 días para GTA 6. Rubius lo flipa con el coche.") == "Rubius lo flipa con el coche."
+
+
+def test_old_tiktok_drafts_do_not_block_new_sends(scratch):
+    """TikTok's pending-draft cap is per 24 h: week-old unposted drafts must not stop new sends (bug 27-29 Nov)."""
+    with scratch() as c:
+        c.execute("DELETE FROM uploads WHERE platform='tiktok' AND status='inbox'")
+        ids = [r[0] for r in c.execute("SELECT id FROM clips LIMIT 7")]
+        for cid in ids[:5]:
+            scheduler._record(c, cid, "tiktok", "inbox", "old")
+        c.execute("UPDATE uploads SET created_at=datetime('now','-5 days') WHERE platform='tiktok'")
+    assert scheduler._tiktok_inbox_count() == 0
+    with scratch() as c:
+        scheduler._record(c, ids[5], "tiktok", "failed", error="x")
+        c.execute("UPDATE uploads SET created_at=datetime('now','-5 days') WHERE clip_id=? AND platform='tiktok'",
+                  (ids[5],))
+        scheduler._record(c, ids[5], "tiktok", "inbox", "new")  # a re-send counts from when it was sent
+        scheduler._record(c, ids[6], "tiktok", "inbox", "new")
+    assert scheduler._tiktok_inbox_count() == 2

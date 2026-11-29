@@ -165,8 +165,11 @@ def _tiktok_status() -> str:
 
 
 def _tiktok_inbox_count() -> int:
+    """Drafts sent in the last 24 h that are still unposted. TikTok's cap is ~5 pending shares per 24 h; counting
+    every old draft ever (as before 29 Nov) let four week-old drafts block all new TikTok sends for two days."""
     with db.connect() as conn:
-        return conn.execute("SELECT COUNT(*) FROM uploads WHERE platform='tiktok' AND status='inbox'").fetchone()[0]
+        return conn.execute("SELECT COUNT(*) FROM uploads WHERE platform='tiktok' AND status='inbox' "
+                            "AND created_at >= datetime('now', '-24 hours')").fetchone()[0]
 
 
 def _tiktok_file(clip) -> Path:
@@ -492,6 +495,7 @@ def _record(conn, clip_id, platform, status, remote_id=None, url=None, error=Non
         "VALUES (?,?,?,?,?,?, CASE WHEN ?='failed' THEN 1 ELSE 0 END) "
         "ON CONFLICT(clip_id, platform) DO UPDATE SET remote_id=excluded.remote_id, url=excluded.url, "
         "status=excluded.status, error=excluded.error, "
+        "created_at=CASE WHEN excluded.status='inbox' THEN datetime('now') ELSE uploads.created_at END, "
         "attempts=CASE WHEN excluded.status='failed' THEN COALESCE(uploads.attempts,0)+1 ELSE uploads.attempts END",
         (clip_id, platform, remote_id, url, status, error, status),
     )
