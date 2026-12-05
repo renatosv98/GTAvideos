@@ -76,10 +76,11 @@ platforms:
     username: gtauploadsx   # posting is refused if the authorised TikTok account is different
     mode: inbox             # inbox = sends to your TikTok drafts (works before audit); direct = publish (needs audited app)
     privacy_level: PUBLIC_TO_EVERYONE
-    long_cut: true          # also render a 61-90 s TikTok version when the moment supports it (Creator Rewards: 1 min+)
+    long_cut: false         # 5 Dec: off. TikTok gets the same short as YouTube (<20 s wins: 3.5k vs 2.1k median); Creator Rewards needs 10k followers first
     extra_scopes: []        # add video.list once it's enabled in the TikTok portal (view counts for the analyst)
   instagram:
     min_gap_minutes: 90     # at most one Reel per 90 min: bursts got the app's API access blocked (18 Nov)
+    max_per_day: 3          # growth experiment 5-12 Dec: does lower volume lift reach? (median was 8 views at 48 h) 0 = no cap
     enabled: true           # Reels via GitHub staging (temporary release file, deleted after each post)
     username: gtauploadsx   # your Instagram handle (no @); posting is refused if the authorised account differs
     api_version: v27.0

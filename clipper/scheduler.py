@@ -198,7 +198,8 @@ def _tiktok_inbox_count() -> int:
 def _tiktok_file(clip) -> Path:
     """The 60-90 s TikTok cut when the producer made one (Creator Rewards pays only on 1 min+), else the short."""
     long = Path(clip["path"]).with_name("tiktok.mp4")
-    return long if long.exists() else Path(clip["path"])
+    use_long = SETTINGS["platforms"]["tiktok"].get("long_cut", True)  # off since 5 Dec: short wins (see settings)
+    return long if use_long and long.exists() else Path(clip["path"])
 
 
 def tiktok_watch() -> list[str]:
@@ -454,11 +455,15 @@ def _yt_cap_clear() -> None:
 
 def _ig_gap_ok() -> bool:
     """At most one Reel every `min_gap_minutes` (bursts of posts get the app/account restricted)."""
-    gap = int(SETTINGS["platforms"].get("instagram", {}).get("min_gap_minutes", 90))
+    cfg = SETTINGS["platforms"].get("instagram", {})
+    gap = int(cfg.get("min_gap_minutes", 90))
+    cap = int(cfg.get("max_per_day") or 0)  # 0 = no daily cap
     with db.connect() as conn:
         r = conn.execute("SELECT COUNT(*) FROM uploads WHERE platform='instagram' AND status='published' "
                          "AND created_at > datetime('now', ?)", (f"-{gap} minutes",)).fetchone()[0]
-    return r == 0
+        day = conn.execute("SELECT COUNT(*) FROM uploads WHERE platform='instagram' AND status='published' "
+                           "AND created_at > datetime('now', '-24 hours')").fetchone()[0] if cap else 0
+    return r == 0 and (not cap or day < cap)
 
 
 NOTE_TITLE = "TikTok captions · GTAuploads"

@@ -3,6 +3,7 @@ from pathlib import Path
 
 from clipper import cuts, kpi
 from clipper.agents import manager, qa, selector
+from test_safety import scratch  # noqa: F401  (shared scratch-database fixture)
 
 
 def _talk(*sentences, start=0.0, word=0.3, gap=0.05, pause=1.0):
@@ -108,3 +109,24 @@ def test_no_new_slots_in_dead_hours(tmp_path, monkeypatch):
         slot = datetime.fromisoformat(scheduler.assign_slot(conn))
         assert not scheduler.dead_hour(slot)
         conn.execute("INSERT INTO clips (status, slot_at) VALUES ('approved', ?)", (slot.isoformat(),))
+
+
+def test_instagram_daily_cap_and_tiktok_short(scratch, monkeypatch):
+    from clipper import scheduler
+    ig = scheduler.SETTINGS["platforms"]["instagram"]
+    monkeypatch.setitem(ig, "max_per_day", 3)
+    monkeypatch.setitem(ig, "min_gap_minutes", 90)
+    with scratch() as c:
+        c.execute("DELETE FROM uploads WHERE platform='instagram'")
+        ids = [r[0] for r in c.execute("SELECT id FROM clips LIMIT 3")]
+        for i, cid in enumerate(ids):
+            scheduler._record(c, cid, "instagram", "published", f"m{i}")
+        c.execute("UPDATE uploads SET created_at=datetime('now','-3 hours') WHERE platform='instagram'")
+    assert scheduler._ig_gap_ok() is False          # 3 in 24 h: capped
+    monkeypatch.setitem(ig, "max_per_day", 0)
+    assert scheduler._ig_gap_ok() is True           # no cap, gap respected
+
+    monkeypatch.setitem(scheduler.SETTINGS["platforms"]["tiktok"], "long_cut", False)
+    clip = {"path": "/x/00001/short.mp4"}
+    monkeypatch.setattr(scheduler.Path, "exists", lambda self: True)
+    assert scheduler._tiktok_file(clip).name == "short.mp4"
