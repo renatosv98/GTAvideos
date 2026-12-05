@@ -18,17 +18,20 @@ from pathlib import Path
 import requests
 
 from .guidance import brief
-from .. import db, llm
+from .. import db, kpi, llm
 from ..config import DATA, ROOT, SETTINGS
 
 REPORT = DATA / "growth_report.md"
+EXPERIMENTS = DATA / "growth_experiments.json"
 LAST = DATA / "growth_last.txt"
 
 SYSTEM = """You are the growth strategist of GTAuploads, a Spanish-language GTA 6 shorts channel (YouTube Shorts,
 TikTok, Instagram Reels) that clips streams from the permitted Spanish streamers with their permission.
 Goal: maximise awareness and follower growth of the three profiles. You know how each platform's profile,
 search and recommendation work (YouTube handle/description/keywords/links/banner/playlists, TikTok bio limits
-and link rules, Instagram bio/links/highlights/category). Recommendations must be specific, ready to paste,
+and link rules, Instagram bio/links/highlights/category). You are judged on views at 48 h per platform (the scoreboard), not on how tidy the profiles look: find why
+posts under-perform from OUR data first (best vs worst posts), then run small measurable experiments, one change
+at a time, and report honestly whether last week's worked. Recommendations must be specific, ready to paste,
 respect each platform's limits, and never impersonate the creators or Rockstar (no official logos, no
 "official" wording). Prioritise by expected impact vs effort."""
 
@@ -52,8 +55,21 @@ SCHEMA = {
             "additionalProperties": False}},
         "consistency_issues": {"type": "array", "items": {"type": "string"}},
         "image_feedback": {"type": "string"},
+        "diagnosis": {"type": "string"},
+        "experiments": {"type": "array", "items": {
+            "type": "object",
+            "properties": {
+                "platform": {"type": "string", "enum": ["youtube", "tiktok", "instagram", "all"]},
+                "hypothesis": {"type": "string"}, "change": {"type": "string"},
+                "who": {"type": "string", "enum": ["owner", "selector", "producer"]},
+                "metric": {"type": "string"}, "success_if": {"type": "string"},
+                "previous_result": {"type": "string"},
+            },
+            "required": ["platform", "hypothesis", "change", "who", "metric", "success_if", "previous_result"],
+            "additionalProperties": False}},
     },
-    "required": ["summary", "score", "recommendations", "consistency_issues", "image_feedback"],
+    "required": ["summary", "score", "recommendations", "consistency_issues", "image_feedback", "diagnosis",
+                 "experiments"],
     "additionalProperties": False,
 }
 
@@ -133,6 +149,30 @@ def collect() -> dict:
     return out
 
 
+def _best_worst(n: int = 6) -> str:
+    """Our own best and worst posts per platform (48 h views) with their packaging - what the growth agent must
+    explain before recommending anything."""
+    rows = kpi.at48()
+    with db.connect() as conn:
+        meta = {r["id"]: (r["title"], json.loads(r["edit_json"] or "{}")) for r in
+                conn.execute("SELECT id, title, edit_json FROM clips")}
+    out = []
+    for plat in ("youtube", "instagram", "tiktok"):
+        rs = sorted((r for r in rows if r["platform"] == plat), key=lambda r: r["views"], reverse=True)
+        if len(rs) < 4:
+            continue
+        for label, part in (("BEST", rs[:n]), ("WORST", rs[-n:])):
+            out.append(f"## {plat} {label}")
+            for r in part:
+                title, e = meta.get(r["clip_id"], ("", {}))
+                pk = e.get("packaging", {})
+                cap = pk.get(f"{plat}_caption") or pk.get("youtube_title") or title
+                out.append(f"- #{r['clip_id']} {r['views']:,} views, {r['likes'] or 0} likes | {r['creator_id']} | "
+                           f"{(r['seconds'] or 0):.0f}s | posted {r['pub'][5:16]} UTC | hook: {e.get('hook')} | "
+                           f"text: {cap[:120]}")
+    return "\n".join(out)
+
+
 def run() -> int:
     print("agent 6 · growth: reading the three profiles ...")
     profiles = collect()
@@ -141,6 +181,11 @@ def run() -> int:
     with db.connect() as conn:
         published = conn.execute("SELECT COUNT(*) FROM clips WHERE status='published'").fetchone()[0]
     previous = REPORT.read_text()[:3000] if REPORT.exists() else "(first report)"
+    prev_exp = EXPERIMENTS.read_text() if EXPERIMENTS.exists() else "(none yet)"
+    with db.connect() as conn:
+        per_day = {r["platform"]: r["n"] for r in conn.execute(
+            "SELECT platform, COUNT(*) AS n FROM uploads WHERE created_at > datetime('now','-7 days') "
+            "AND status IN ('published','scheduled','inbox') GROUP BY platform")}
 
     with tempfile.TemporaryDirectory() as d:
         images, labels = [], []
@@ -153,7 +198,10 @@ def run() -> int:
         clean = {k: {kk: vv for kk, vv in v.items() if not kk.startswith("_")} for k, v in profiles.items()}
         r = llm.ask_json(SYSTEM + brief("growth"), (
             f"Today: {datetime.now():%Y-%m-%d}. Shorts published so far: {published}. "
-            f"Posting cadence: one clip every 4 h on all three platforms.\n\n"
+            f"Posts in the last 7 days per platform: {json.dumps(per_day)}.\n\n"
+            f"# SCOREBOARD (views at 48 h, age-matched)\n{kpi.scorecard()}\n\n"
+            f"# Our best and worst posts\n{_best_worst()}\n\n"
+            f"# Your experiments from last time (grade each with the scoreboard)\n{prev_exp}\n\n"
             f"# Profiles (from the APIs)\n{json.dumps(clean, ensure_ascii=False, indent=1)}\n\n"
             f"# Images attached, in order: {', '.join(labels) or 'none'}\n\n"
             f"# What's performing (analyst)\n{analyst[:2500]}\n\n# Content playbook\n{playbook[:2000]}\n\n"
@@ -164,7 +212,12 @@ def run() -> int:
             "playlists/highlights/pinned posts, posting/caption habits that drive profile visits. Each with the "
             "exact text to paste (respect character limits: TikTok bio 80, Instagram bio 150, YouTube description "
             "1000) and where to click; (4) consistency issues between the three profiles; (5) feedback on the "
-            "images."), SCHEMA, images=images or None)
+            "images; (6) diagnosis: 4-8 sentences explaining from the scoreboard and best/worst lists WHY views are "
+            "where they are on each platform (e.g. Instagram: ~half the Reels get ~200 views and half under 10 - "
+            "what separates them?); (7) experiments: 2-4 small, measurable tests for the next 7 days, one variable "
+            "each, with who applies it (owner = profile/app, selector = what we clip, producer = edit/QA), the "
+            "metric and the success threshold; grade last week's in previous_result."), SCHEMA,
+            images=images or None, effort="high")
 
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
     order = {"high": 0, "medium": 1, "low": 2}
@@ -177,6 +230,16 @@ def run() -> int:
                   "- **Paste this:**", "", "```", x["paste_this"], "```", ""]
     lines += ["## Consistency between profiles", ""] + [f"- {c}" for c in r["consistency_issues"]]
     lines += ["", "## Profile pictures and banner", "", r["image_feedback"], ""]
+    lines[5:5] = ["## Why views are where they are", "", r["diagnosis"], "", "## Experiments this week", ""] + [
+        f"- **[{x['platform']} · {x['who']}]** {x['change']} — *{x['hypothesis']}* Metric: {x['metric']}; "
+        f"success if {x['success_if']}. Last time: {x['previous_result']}" for x in r["experiments"]] + [""]
+    EXPERIMENTS.write_text(json.dumps(r["experiments"], ensure_ascii=False, indent=1))
+    with db.connect() as conn:  # agents get their experiment as standing feedback
+        for x in r["experiments"]:
+            if x["who"] in ("selector", "producer"):
+                conn.execute("INSERT INTO agent_feedback (from_agent, to_agent, kind, message) VALUES "
+                             "('growth', ?, 'experiment', ?)", (x["who"], f"Experiment ({x['platform']}): "
+                             f"{x['change']} Success if {x['success_if']}."))
     REPORT.write_text("\n".join(lines))
     LAST.write_text(datetime.now(timezone.utc).isoformat())
     print(f"    score {r['score']}/100 · {len(recs)} recommendations → {REPORT.relative_to(ROOT)}")

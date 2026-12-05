@@ -21,6 +21,7 @@ from ..config import ROOT, SETTINGS, Creator
 from ..llm import ask_json
 from ..music import MOODS
 from ..render import plan_segments
+from .. import cuts as cutlib
 from .transcriber import phrases, words_between
 
 PLAYBOOK = ROOT / "config" / "playbook.md"
@@ -34,10 +35,14 @@ Editor's rules:
 - GTA ONLY: the moment must be about GTA (GTA gameplay, GTA 6 news/trailer/download reactions, GTA hype or rants).
   Streams are often mixed with other games (WoW, Minecraft...): reject those parts, however funny. Fewer clips is fine.
 - Prefer: dramatic fails, last-second wins/losses, rage, chaos, absurd game physics, big reveals, first reactions to GTA 6.
-- Start as late as possible: the first second must already be interesting. End right after the reaction.
+- COMPLETE STORY, NEVER CUT MID-SENTENCE (owner's #1 complaint, 5 Dec: ~30% of clips started/ended mid-sentence).
+  The first words must make sense without what came before; the clip ends after the payoff AND the reaction
+  sentence is finished. If the setup needs 20 s of context, it is not a short: skip it.
+- Start as late as the story allows: the first second must already be interesting. End right after the reaction.
 - Cut dead air: drop silences > 1.5 s, results/loading screens that drag, off-topic chatter, but keep silent moments
   where the action on screen IS the story.
-- Ideal length 20-40 s of kept footage.
+- Length: our data (185 Shorts, 48 h views) - under 20 s median 3,500 views vs 2,100 for 20-30 s. Aim 12-25 s,
+  but a complete story beats a short one: never cut the payoff or the setup to save seconds.
 
 Reference short (scored 80): IlloJuan's GTA 5 triathlon. Hook text "Iba 2º a 10 metros de la meta...". He sprints for 2nd
 yelling "me va a dar un infarto", his character collapses face-first from exhaustion metres from the line, others overtake,
@@ -163,6 +168,8 @@ def _frames(video: Path, start: float, end: float, n: int, out_dir: Path, tag: s
     return paths
 
 
+CONTEXT_S = 10  # the editor sees (and may cut into) this much speech before/after the scout's window
+
 PART_HOURS = 4  # long streams are scouted in parts of this length so every hour gets a fair look
 
 
@@ -207,8 +214,9 @@ def edit(video: Path, report: dict, creator: Creator, moments: list[dict]) -> li
     parts, images = [], []
     with tempfile.TemporaryDirectory(prefix="clipper-frames-") as tmp:
         for i, m in enumerate(moments):
-            ws = words_between(report["words"], m["start"], m["end"])
-            lines = "\n".join(f"  [{a:.1f}-{b:.1f}] {t}" for a, b, t in phrases(ws)) or "  (no speech)"
+            ws = words_between(report["words"], m["start"] - CONTEXT_S, m["end"] + CONTEXT_S)
+            lines = "\n".join(f"  [{a:.1f}-{b:.1f}]{'' if m['start'] <= a < m['end'] else ' (outside window)'} {t}"
+                               for a, b, t in phrases(ws)) or "  (no speech)"
             fr = _frames(video, m["start"], m["end"], n_frames, Path(tmp), f"m{i}")
             names = ", ".join(f"{p.name} @ {m['start'] + (m['end'] - m['start']) * (k + 1) / (n_frames + 1):.0f}s"
                               for k, p in enumerate(fr))
@@ -219,7 +227,8 @@ def edit(video: Path, report: dict, creator: Creator, moments: list[dict]) -> li
             f"{_context(creator)}\n\n"
             f"Plan the final shorts from these shortlisted moments. For each pick:\n"
             f"- keep_segments: exact cut list (absolute seconds, in order) within the moment, {cfg['min_seconds']}-"
-            f"{cfg['max_seconds']} s in total; cut at phrase boundaries.\n"
+            f"{cfg['max_seconds']} s in total; cut ONLY at phrase boundaries (never inside a phrase); you may extend up to {CONTEXT_S} s outside the window "
+            f"if the setup or the reaction needs it.\n"
             f"- hook: 3-8 words on screen for the first 3 s, curiosity without spoiling the payoff.\n"
             f"- viral_chance 0-100, calibrated: 70-90 = complete story + visual payoff anyone gets without context + big "
             f"reaction; 40-69 = clear payoff but slower or needs context; 15-39 = funny line, little action; <15 = skip it.\n"
@@ -237,7 +246,9 @@ def edit(video: Path, report: dict, creator: Creator, moments: list[dict]) -> li
         if not 0 <= p["moment_id"] < len(moments) or p["viral_chance"] < 15:
             continue
         m = moments[p["moment_id"]]
-        segs = plan_segments(m["start"], m["end"], [(k["start"], k["end"]) for k in p["keep_segments"]])
+        lo, hi = m["start"] - CONTEXT_S, m["end"] + CONTEXT_S
+        segs = plan_segments(lo, hi, [(k["start"], k["end"]) for k in p["keep_segments"]])
+        segs = cutlib.snap(segs, words_between(report["words"], lo - 5, hi + 5), lo, hi)  # never mid-sentence
         total = sum(b - a for a, b in segs)
         if total < cfg["min_seconds"] or total > cfg["max_seconds"] + 5:
             print(f"    skipping '{p['title']}': {total:.0f}s after cuts")

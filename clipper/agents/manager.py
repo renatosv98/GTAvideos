@@ -13,11 +13,12 @@ import json
 import subprocess
 from datetime import datetime, timezone
 
-from .. import db, health, llm
+from .. import db, health, kpi, llm
 from ..config import DATA, ROOT
 from . import guidance
 
 REPORT = DATA / "manager_report.md"
+TARGETS = DATA / "manager_targets.json"
 HISTORY = DATA / "manager_history"
 LAST = DATA / "manager_last.txt"
 MAX_INSTRUCTIONS = 1800  # characters of manager instructions per agent: keep prompts focused
@@ -38,7 +39,12 @@ Rules for you:
   Read the publication table; for each gap decide: in progress (leave it), retry it (retry_publish), stop it
   (hold, only if not live anywhere) or improve its text first (repackage). Explain each action.
 - Think beyond the current setup: what is missing, what would grow the channel faster (improvements).
-- Read the "System state" section before judging: things in progress are not failures."""
+- Read the "System state" section before judging: things in progress are not failures. Never repeat an owner
+  ask that System state shows is already done.
+- You are judged on the SCOREBOARD (views at 48 h per platform, week over week). Start from it: which number
+  moved, why (cite clips), and which agent change will move it next. Every week you set 1-3 measurable targets
+  and next time you report hit/miss honestly and change course on a miss. Quality over quantity: a full queue
+  of mediocre clips is not success; a story cut mid-sentence is a quality incident."""
 
 SCHEMA = {
     "type": "object",
@@ -75,8 +81,15 @@ SCHEMA = {
                            "who": {"type": "string", "enum": ["developer", "owner", "agents"]},
                            "impact": {"type": "string", "enum": ["high", "medium", "low"]}},
             "required": ["idea", "why", "who", "impact"], "additionalProperties": False}},
+        "targets": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"metric": {"type": "string"}, "now": {"type": "string"}, "target": {"type": "string"},
+                           "by": {"type": "string"}, "plan": {"type": "string"},
+                           "last_result": {"type": "string", "enum": ["hit", "missed", "too early", "new"]}},
+            "required": ["metric", "now", "target", "by", "plan", "last_result"], "additionalProperties": False}},
     },
-    "required": ["summary", "reviews", "owner_actions", "actions", "improvements"], "additionalProperties": False,
+    "required": ["summary", "reviews", "owner_actions", "actions", "improvements", "targets"],
+    "additionalProperties": False,
 }
 
 
@@ -216,6 +229,7 @@ def publication_table() -> str:
 
 
 def _state() -> str:
+    """Live facts (computed now, never hard-coded) so the manager doesn't chase things already fixed."""
     from ..config import SETTINGS
     from .producer import auto_approve_active
     pl = SETTINGS["platforms"]
@@ -223,15 +237,28 @@ def _state() -> str:
     q = _q("SELECT MAX(slot_at) AS m FROM clips WHERE status='approved'")[0]["m"]
     busy_txt = ", ".join(f"#{b['id']} {b['creator_id']} ({b['status']})" for b in busy) or "none"
     until = SETTINGS.get("autopilot", {}).get("auto_approve_until")
+    day = {r["platform"]: r["n"] for r in _q(
+        "SELECT platform, COUNT(*) AS n FROM uploads WHERE status IN ('published','scheduled','inbox') "
+        "AND created_at > datetime('now','-24 hours') GROUP BY platform")}
+    tt = _q("SELECT SUM(created_at > datetime('now','-24 hours')) AS fresh, COUNT(*) AS n FROM uploads "
+            "WHERE platform='tiktok' AND status='inbox'")[0]
+    capped = DATA / "youtube_capped.json"
+    yt_block = capped.read_text()[:200] if capped.exists() and (
+        datetime.now().timestamp() - capped.stat().st_mtime) < 86400 else "none in the last 24 h"
     return "\n".join([
-        f"- Platforms: YouTube {'on' if pl['youtube']['enabled'] else 'off'} (automatic). TikTok "
-        f"{'on' if pl['tiktok']['enabled'] else 'off'} in '{pl['tiktok'].get('mode')}' mode: drafts the owner must "
-        "tap Post on; TikTok holds max ~5 unposted drafts; app review pending. Instagram "
-        f"{'on' if pl.get('instagram', {}).get('enabled') else 'off'}: switched on 16 Nov; older clips catch up at "
-        "1 post per 3 h per platform, so gaps on older clips are expected for ~30 h.",
+        f"- Uploads in the last 24 h: {json.dumps(day)} (YouTube uploads are scheduled up to 48 h ahead).",
+        "- YouTube: Google login is in PRODUCTION mode since 24 Nov (no weekly expiry) - never ask the owner to "
+        f"switch it. YouTube refusals (quota/limit/login) in the last 24 h: {yt_block}.",
+        f"- TikTok: '{pl['tiktok'].get('mode')}' mode (owner taps Post). Unposted drafts: {tt['n'] or 0} total, "
+        f"{tt['fresh'] or 0} sent in the last 24 h (TikTok's cap is ~5 per 24 h; older ones don't block). "
+        "TikTok app review for stats scopes: pending.",
+        f"- Instagram: {'on' if pl.get('instagram', {}).get('enabled') else 'off'}, at most 1 Reel per "
+        f"{pl.get('instagram', {}).get('min_gap_minutes', 90)} min (owner rule).",
         f"- Streams being processed right now (not stuck): {busy_txt}",
         f"- Auto-approve: {'ON until ' + str(until) if auto_approve_active() else 'OFF (owner reviews)'}",
-        f"- Posting queue ends at: {q or 'nothing queued'} (UTC). Cadence: 1 clip every 4 h.",
+        f"- Posting queue ends at: {q or 'nothing queued'} (UTC).",
+        "- Cuts are snapped to sentence boundaries in code since 5 Dec and QA now sees the speech before/after "
+        "each clip; clips queued before that were swept for mid-sentence cuts.",
         "- Everything runs on the owner's Mac; while it sleeps nothing uploads except YouTube pre-scheduled posts.",
         ("- YouTube edit permission: YES (repackage updates YouTube too; hold unschedules it)." if __import__(
             "clipper.uploaders.youtube", fromlist=["can_edit"]).can_edit() else
@@ -322,8 +349,11 @@ def run() -> int:
     team = "\n\n".join(f"### {a}: {desc}\nCurrent instructions file:\n{guidance.instructions(a) or '(none)'}"
                        for a, desc in guidance.AGENTS.items())
     previous = REPORT.read_text()[:2500] if REPORT.exists() else "(first review)"
+    prev_targets = TARGETS.read_text() if TARGETS.exists() else "(none yet: set the first ones)"
     r = llm.ask_json(SYSTEM + "\n\n" + guidance.permitted_text(), (
-        f"Today: {datetime.now():%Y-%m-%d %H:%M}.\n\n# The team and their current instructions\n{team}\n\n"
+        f"Today: {datetime.now():%Y-%m-%d %H:%M}.\n\n# SCOREBOARD (start here)\n{kpi.scorecard()}\n\n"
+        f"# Your targets from last time (grade each: hit / missed / too early)\n{prev_targets}\n\n"
+        f"# The team and their current instructions\n{team}\n\n"
         f"# System state (read first)\n{_state()}\n\n"
         f"# Publication table: every clip x every enabled platform\n{table}\n\n"
         "# Housekeeping just done\n" + ("\n".join(f"- {h}" for h in housekeeping) or "- nothing") + "\n\n"
@@ -335,7 +365,9 @@ def run() -> int:
         "repeat the owner rules) and the reason. Then owner_actions: things only the owner can do (accounts, "
         "approvals, decisions, conflicts with owner rules). actions: orders to fix publication gaps or quality "
         "problems now (only when needed). improvements: what is missing or could be done better beyond the current "
-        "agents (who: developer = code change, owner, agents). Finally a 4-6 sentence summary for the owner."),
+        "agents (who: developer = code change, owner, agents). targets: 1-3 measurable targets for the coming "
+        "week from the scoreboard (keep a target until it is hit or clearly wrong). Finally a 4-6 sentence summary "
+        "for the owner that opens with the scoreboard trend in numbers."),
         SCHEMA)
 
     HISTORY.mkdir(parents=True, exist_ok=True)
@@ -358,7 +390,12 @@ def run() -> int:
                     changed.append(a)
 
     acted = _act(r["actions"])
-    lines = [f"# Manager review · {stamp.replace('_', ' ')}", "", r["summary"], "",
+    TARGETS.write_text(json.dumps(r["targets"], ensure_ascii=False, indent=1))
+    lines = [f"# Manager review · {stamp.replace('_', ' ')}", "", r["summary"], "", "## Scoreboard", "",
+             kpi.scorecard(), "", "## Targets", "", "| Metric | Now | Target | By | Last result | Plan |",
+             "|---|---|---|---|---|---|"] + [
+             f"| {t['metric']} | {t['now']} | {t['target']} | {t['by']} | {t['last_result']} | {t['plan'][:160]} |"
+             for t in r["targets"]] + ["",
              "## Actions taken", ""] + ([f"- {x}" for x in housekeeping + acted] or ["- none"]) + [
              "", "## Publication control", "", table, "", "## Grades", "",
              "| Agent | Grade | Working | Problems |", "|---|---|---|---|"]

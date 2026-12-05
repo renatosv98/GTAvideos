@@ -10,7 +10,7 @@ import json
 from datetime import date
 from pathlib import Path
 
-from .. import db, music
+from .. import cuts as cutlib, db, music
 from ..config import DATA, SETTINGS, Creator
 from ..scheduler import assign_slot, reprioritize
 from ..render import render_clip
@@ -75,7 +75,7 @@ def run(stream_id: int, video: Path, creator: Creator, picks: list[dict]) -> lis
         ids.append(clip_id)
         print(f"    #{clip_id} [{p['viral_chance']}% viral chance, music: {edit['music'] or 'none'}] {p['title']}")
         if path:
-            check_and_approve(clip_id, creator)
+            check_and_approve(clip_id, creator, _stream_words(video))
     return ids
 
 
@@ -86,7 +86,15 @@ def auto_approve_active() -> bool:
     return bool(until) and date.today() <= date.fromisoformat(str(until))
 
 
-def check_and_approve(clip_id: int, creator: Creator) -> str:
+def _stream_words(video: Path) -> list[dict]:
+    """The stream's full transcript (data/streams/<id>/report.json), so QA hears what's around the clip."""
+    try:
+        return json.loads((Path(video).parent / "report.json").read_text())["words"]
+    except (OSError, ValueError, KeyError):
+        return []
+
+
+def check_and_approve(clip_id: int, creator: Creator, stream_words: list[dict] | None = None) -> str:
     """QA the finished short; failures go back to the selector as feedback. Passing clips are auto-approved
     while auto-approve is on (week 1), otherwise they wait for you in `clipper review`."""
     cfg = SETTINGS.get("autopilot", {})
@@ -97,9 +105,12 @@ def check_and_approve(clip_id: int, creator: Creator) -> str:
             (clip_id,))]
     edit = json.loads(clip["edit_json"] or "{}")
     words = json.loads(clip["words_json"] or "[]")
+    segs = [tuple(c) for c in (edit.get("cuts") or [[clip["start"], clip["end"]]])]
+    sw = stream_words or words
+    before, heard, after = cutlib.context(segs, sw)
     try:
-        r = qa.review(Path(clip["path"]), {**clip, "hook": edit.get("hook")}, " ".join(w["w"] for w in words),
-                      existing, creator.language)
+        r = qa.review(Path(clip["path"]), {**clip, "hook": edit.get("hook")}, heard, existing, creator.language,
+                      before=before, after=after, cut_issues=cutlib.issues(segs, sw))
     except Exception as e:
         print(f"    #{clip_id} QA could not run ({e}); left for manual review")
         return "rendered"
