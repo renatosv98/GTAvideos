@@ -92,3 +92,19 @@ def test_manager_state_is_live_not_stale():
     assert "every 4 h" not in s and "switched on 16 Nov" not in s
     assert "PRODUCTION" in s and "last 24 h" in s
     assert "targets" in manager.SCHEMA["required"]
+
+
+def test_no_new_slots_in_dead_hours(tmp_path, monkeypatch):
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+    from clipper import scheduler
+    monkeypatch.setitem(scheduler.SETTINGS["schedule"], "skip_hours_utc", [20, 21, 22, 23])
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute("CREATE TABLE clips (id INTEGER PRIMARY KEY, status TEXT, slot_at TEXT)")
+    last = datetime.now(timezone.utc).replace(hour=18, minute=30, second=0, microsecond=0) + timedelta(days=2)
+    conn.execute("INSERT INTO clips (status, slot_at) VALUES ('approved', ?)", (last.isoformat(),))
+    for _ in range(12):
+        slot = datetime.fromisoformat(scheduler.assign_slot(conn))
+        assert not scheduler.dead_hour(slot)
+        conn.execute("INSERT INTO clips (status, slot_at) VALUES ('approved', ?)", (slot.isoformat(),))

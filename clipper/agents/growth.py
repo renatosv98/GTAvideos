@@ -149,6 +149,14 @@ def collect() -> dict:
     return out
 
 
+def _live_state() -> str:
+    try:
+        from .manager import _state
+        return _state()
+    except Exception as e:  # never block the report on this
+        return f"(unavailable: {e})"
+
+
 def _best_worst(n: int = 6) -> str:
     """Our own best and worst posts per platform (48 h views) with their packaging - what the growth agent must
     explain before recommending anything."""
@@ -199,6 +207,7 @@ def run() -> int:
         r = llm.ask_json(SYSTEM + brief("growth"), (
             f"Today: {datetime.now():%Y-%m-%d}. Shorts published so far: {published}. "
             f"Posts in the last 7 days per platform: {json.dumps(per_day)}.\n\n"
+            f"# Live system facts (true right now; never ask the owner for something done here)\n{_live_state()}\n\n"
             f"# SCOREBOARD (views at 48 h, age-matched)\n{kpi.scorecard()}\n\n"
             f"# Our best and worst posts\n{_best_worst()}\n\n"
             f"# Your experiments from last time (grade each with the scoreboard)\n{prev_exp}\n\n"

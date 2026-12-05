@@ -60,6 +60,7 @@ schedule:
   anchor_hour: 0            # slots at 00:00, 04:00, 08:00 ... in timezone below
   timezone: Europe/London
   youtube_upload_ahead_hours: 48   # upload private early with publishAt; YouTube publishes on time even if your Mac is off
+  skip_hours_utc: [20, 21, 22, 23] # no posts 20:00-23:59 UTC: 15 of 31 YouTube Shorts there got <200 views (5 Dec)
 
 platforms:
   youtube:

@@ -68,7 +68,30 @@ def assign_slot(conn: sqlite3.Connection) -> str:
     ).fetchone()
     if row["m"]:
         candidate = max(candidate, _parse(row["m"]) + step)
+    while dead_hour(candidate):
+        candidate += step
     return candidate.isoformat()
+
+
+def dead_hour(t: datetime) -> bool:
+    """Slots posts must not use (schedule.skip_hours_utc). 5 Dec: 15 of 31 YouTube Shorts published at 20:30/22:30
+    UTC got <200 views at 48 h (13-40 views) vs ~1 in 20 at other hours."""
+    return t.astimezone(UTC).hour in set(SETTINGS["schedule"].get("skip_hours_utc") or [])
+
+
+def move_out_of_dead_hours(conn: sqlite3.Connection) -> int:
+    """Re-book queued clips sitting in a dead hour (unless already uploaded somewhere: YouTube moves cost quota)."""
+    rows = conn.execute(
+        "SELECT id, slot_at FROM clips WHERE status='approved' AND slot_at IS NOT NULL AND id NOT IN "
+        "(SELECT clip_id FROM uploads WHERE status IN ('scheduled','published','inbox')) ORDER BY slot_at").fetchall()
+    moved = [r["id"] for r in rows if dead_hour(_parse(r["slot_at"]))]
+    for cid in moved:
+        conn.execute("UPDATE clips SET slot_at=NULL WHERE id=?", (cid,))
+    for cid in moved:
+        conn.execute("UPDATE clips SET slot_at=? WHERE id=?", (assign_slot(conn), cid))
+    if moved:
+        reprioritize(conn)
+    return len(moved)
 
 
 CREATOR_PRIOR_CLIPS = 5   # shrink a creator's average toward the channel average as if it had 5 average clips
