@@ -119,3 +119,27 @@ def context(segs: list[tuple[float, float]], words: list[dict], secs: float = 10
     for a, b in segs:
         parts.append(" ".join(w["w"] for w in words if a <= w["s"] < b))
     return before, " ‖CUT‖ ".join(parts), after
+
+
+def extend(segs: list[tuple[float, float]], words: list[dict], start: bool = True, end: bool = True,
+           max_extra: float = 8.0) -> list[tuple[float, float]]:
+    """QA said the story is cut: pull in the previous sentence (missing setup) and/or the next one (missing
+    payoff/reaction), each up to max_extra seconds, then snap to sentence boundaries."""
+    if not segs or not words:
+        return list(segs)
+    words = sorted(words, key=lambda w: w["s"])
+    starts = _starts(words)
+    segs = [list(s) for s in segs]
+    if start:
+        prev = [w for w in words if w["e"] <= segs[0][0] - 0.05]
+        if prev:
+            p0, _ = _phrase_bounds(prev[-1]["s"] + 0.01, words, starts)
+            if segs[0][0] - p0 <= max_extra:
+                segs[0][0] = p0 - LEAD
+    if end:
+        nxt = [w for w in words if w["s"] >= segs[-1][1] + 0.05]
+        if nxt:
+            _, p1 = _phrase_bounds(nxt[0]["s"] + 0.01, words, starts)
+            if p1 - segs[-1][1] <= max_extra:
+                segs[-1][1] = p1 + TAIL
+    return snap([tuple(s) for s in segs], words)

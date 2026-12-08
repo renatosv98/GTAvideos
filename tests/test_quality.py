@@ -130,3 +130,53 @@ def test_instagram_daily_cap_and_tiktok_short(scratch, monkeypatch):
     clip = {"path": "/x/00001/short.mp4"}
     monkeypatch.setattr(scheduler.Path, "exists", lambda self: True)
     assert scheduler._tiktok_file(clip).name == "short.mp4"
+
+
+def test_offline_errors_are_not_clip_failures():
+    from clipper import scheduler
+    assert scheduler.offline(Exception("HTTPSConnectionPool(host='open.tiktokapis.com'): Max retries exceeded "
+                                       "(Caused by NameResolutionError(...))"))
+    assert scheduler.offline(Exception("Unable to find the server at youtube.googleapis.com"))
+    assert not scheduler.offline(Exception("spam_risk_too_many_pending_share"))
+    assert not scheduler.offline(Exception("Remote end closed connection without response"))
+
+
+def test_extend_pulls_in_missing_setup_and_reaction():
+    clip = [(W[7]["s"] - 0.15, W[12]["e"] + 0.3)]           # sentence 2 only
+    longer = cuts.extend(clip, W, start=True, end=False)
+    assert longer[0][0] <= W[0]["s"] and abs(longer[-1][1] - clip[-1][1]) < 0.01   # sentence 1 (setup) added
+    longer = cuts.extend(clip, W, start=False, end=True)
+    assert longer[-1][1] >= W[20]["e"] and abs(longer[0][0] - clip[0][0]) < 0.01   # sentence 3 (payoff) added
+    assert cuts.issues(longer, W) == []
+
+
+def test_story_cut_rejection_is_recut_once(scratch, monkeypatch, tmp_path):
+    import json as _json
+    from clipper.agents import producer
+    calls = []
+
+    def fake_review(short, clip, heard, existing, lang, **kw):
+        calls.append(heard)
+        ok = len(calls) > 1
+        return {"passed": ok, "issues": [] if ok else ["STORY CUT: ends before the payoff"], "duplicate_of": "",
+                "title": "t", "caption": "c"}
+    monkeypatch.setattr(producer.qa, "review", fake_review)
+    monkeypatch.setattr(producer, "produce", lambda cid, video, creator: tmp_path / "short.mp4")
+    monkeypatch.setattr(producer, "tiktok_cut", lambda *a: None)
+    monkeypatch.setattr(producer, "assign_slot", lambda conn: "2030-01-01T10:30:00+00:00")
+    monkeypatch.setattr(producer, "reprioritize", lambda conn: None)
+    monkeypatch.setitem(producer.SETTINGS["autopilot"], "auto_approve_until", "always")
+    with scratch() as c:
+        sid = c.execute("SELECT id FROM streams LIMIT 1").fetchone()[0]
+        cid = c.execute("INSERT INTO clips (stream_id, start, end, score, title, caption, status, path, edit_json, "
+                        "words_json) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        (sid, W[7]["s"], W[12]["e"], 60, "t", "c", "rendered", str(tmp_path / "short.mp4"),
+                         _json.dumps({"cuts": [[W[7]["s"] - 0.15, W[12]["e"] + 0.3]]}), "[]")).lastrowid
+
+    class C:
+        language = "es"
+    assert producer.check_and_approve(cid, C(), W, tmp_path / "source.mp4") == "approved"
+    assert len(calls) == 2 and "pillado" in calls[1] and "pillado" not in calls[0]
+    with scratch() as c:
+        e = _json.loads(c.execute("SELECT edit_json FROM clips WHERE id=?", (cid,)).fetchone()[0])
+    assert e["recut"] and e["cuts"][-1][1] >= W[20]["e"]

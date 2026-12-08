@@ -75,7 +75,7 @@ def run(stream_id: int, video: Path, creator: Creator, picks: list[dict]) -> lis
         ids.append(clip_id)
         print(f"    #{clip_id} [{p['viral_chance']}% viral chance, music: {edit['music'] or 'none'}] {p['title']}")
         if path:
-            check_and_approve(clip_id, creator, _stream_words(video))
+            check_and_approve(clip_id, creator, _stream_words(video), video)
     return ids
 
 
@@ -94,7 +94,40 @@ def _stream_words(video: Path) -> list[dict]:
         return []
 
 
-def check_and_approve(clip_id: int, creator: Creator, stream_words: list[dict] | None = None) -> str:
+STORY_CUT = ("story cut", "mid-sentence", "middle of a sentence", "cut off", "setup is", "payoff is in the after")
+
+
+def _recut(clip_id: int, why: str, video: Path, creator: Creator, stream_words: list[dict]) -> bool:
+    """QA failed a clip for a cut story: extend it to take in the missing setup and/or reaction and re-render it
+    (once). 7 Dec: the manager saw good clips (#426 crowd chaos) thrown away for a cut a few seconds too early."""
+    w = why.lower()
+    start = any(k in w for k in ("start", "opens", "begin", "setup", "before"))
+    end = any(k in w for k in ("end", "payoff", "reaction", "punchline", "after"))
+    if not (start or end):
+        start = end = True
+    with db.connect() as conn:
+        r = conn.execute("SELECT * FROM clips WHERE id=?", (clip_id,)).fetchone()
+    edit = json.loads(r["edit_json"] or "{}")
+    old = [tuple(c) for c in (edit.get("cuts") or [[r["start"], r["end"]]])]
+    new = cutlib.extend(old, stream_words, start=start, end=end)
+    total = sum(b - a for a, b in new)
+    if new == old or total > SETTINGS["analysis"]["max_seconds"] + 10:
+        return False
+    edit.update(cuts=[list(c) for c in new], recut=why[:200])
+    words = [x for x in stream_words if new[0][0] <= x["s"] < new[-1][1]]
+    with db.connect() as conn:
+        conn.execute("UPDATE clips SET start=?, end=?, edit_json=?, words_json=?, status='rendered' WHERE id=?",
+                     (new[0][0], new[-1][1], json.dumps(edit, ensure_ascii=False), json.dumps(words), clip_id))
+    path = produce(clip_id, video, creator)
+    with db.connect() as conn:
+        conn.execute("UPDATE clips SET path=? WHERE id=?", (str(path), clip_id))
+    print(f"    #{clip_id} re-cut to {total:.0f}s ({'setup' if start else ''}{' + ' if start and end else ''}"
+          f"{'reaction' if end else ''} added); checking again")
+    return True
+
+
+def check_and_approve(clip_id: int, creator: Creator, stream_words: list[dict] | None = None,
+                      video: Path | None = None) -> str:
     """QA the finished short; failures go back to the selector as feedback. Passing clips are auto-approved
     while auto-approve is on (week 1), otherwise they wait for you in `clipper review`."""
     cfg = SETTINGS.get("autopilot", {})
@@ -118,6 +151,14 @@ def check_and_approve(clip_id: int, creator: Creator, stream_words: list[dict] |
         conn.execute("UPDATE clips SET title=?, caption=? WHERE id=?", (r["title"], r["caption"], clip_id))
         if not r["passed"]:
             why = "; ".join(r["issues"]) + (f" (duplicate of: {r['duplicate_of']})" if r["duplicate_of"] else "")
+            if (video and stream_words and not edit.get("recut") and not r["duplicate_of"]
+                    and any(k in why.lower() for k in STORY_CUT)):
+                conn.commit()
+                try:
+                    if _recut(clip_id, why, video, creator, stream_words):
+                        return check_and_approve(clip_id, creator, stream_words, video)
+                except Exception as e:  # a failed re-cut just means the clip stays rejected
+                    print(f"    #{clip_id} re-cut failed ({e})")
             conn.execute("UPDATE clips SET status='rejected', review_notes=? WHERE id=?", (f"QA: {why}", clip_id))
             conn.execute("INSERT INTO agent_feedback (from_agent, to_agent, clip_id, kind, message) "
                          "VALUES ('producer','selector',?,'qa_fail',?)", (clip_id, f"Rejected '{clip['title']}': {why}"))

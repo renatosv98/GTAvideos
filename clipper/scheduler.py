@@ -250,6 +250,19 @@ class SafetyStop(RuntimeError):
     pass
 
 
+class Offline(RuntimeError):
+    """The Mac lost its internet connection mid-run: stop, record nothing, try again next run."""
+
+
+OFFLINE_SIGNS = ("NameResolutionError", "nodename nor servname", "ServerNotFoundError", "Unable to find the server",
+                 "Temporary failure in name resolution", "Network is unreachable", "No route to host")
+
+
+def offline(err) -> bool:
+    """8 Dec: a ~1 h outage made 70 TikTok sends each burn one of their 5 attempts. Not the clip's fault."""
+    return any(k in f"{type(err).__name__} {err}" for k in OFFLINE_SIGNS)
+
+
 def _ledger_path() -> Path:
     from .config import DATA
     return DATA / "posted.jsonl"
@@ -723,6 +736,9 @@ def publish_due(dry_run: bool = False) -> None:
             _publish_due(dry_run)
         except SafetyStop:
             return  # already alerted; nothing more is posted until the problem is fixed
+        except Offline:
+            print("📡 No internet connection: nothing recorded as failed; trying again next run.")
+            return
         if not dry_run and SETTINGS["platforms"]["tiktok"].get("mode") == "inbox":
             try:
                 if tiktok_captions_note():
@@ -819,6 +835,8 @@ def _publish_due(dry_run: bool = False) -> None:
                 except SafetyStop:
                     raise
                 except Exception as e:
+                    if offline(e):
+                        raise Offline(str(e)) from e
                     if yt_refused(e):
                         # channel upload limit or API quota: not the clip's fault, so no attempt is burnt
                         print("   YouTube refused (upload limit or API quota); will retry within the hour")
@@ -845,6 +863,8 @@ def _publish_due(dry_run: bool = False) -> None:
                 except SafetyStop:
                     raise
                 except Exception as e:
+                    if offline(e):
+                        raise Offline(str(e)) from e
                     if "too_many_pending" in str(e):
                         # TikTok allows only ~5 unposted drafts; wait until the owner posts some, retry next run
                         print("   TikTok inbox full (post your drafts in the app); will retry")
@@ -867,6 +887,8 @@ def _publish_due(dry_run: bool = False) -> None:
                 except SafetyStop:
                     raise
                 except Exception as e:
+                    if offline(e):
+                        raise Offline(str(e)) from e
                     print(f"   Instagram failed: {e}")
                     if any(w.lower() in str(e).lower() for w in IG_PAUSE_WORDS):
                         _ig_pause(str(e))  # not the clip's fault: don't burn its attempts
