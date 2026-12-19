@@ -180,3 +180,16 @@ def test_story_cut_rejection_is_recut_once(scratch, monkeypatch, tmp_path):
     with scratch() as c:
         e = _json.loads(c.execute("SELECT edit_json FROM clips WHERE id=?", (cid,)).fetchone()[0])
     assert e["recut"] and e["cuts"][-1][1] >= W[20]["e"]
+
+
+def test_autopilot_waits_for_network_and_keeps_the_cycle(tmp_path, monkeypatch):
+    from clipper import autopilot
+    real_online = autopilot._online
+    monkeypatch.setattr(autopilot, "DATA", tmp_path)
+    monkeypatch.setattr(autopilot, "_cycle_due", lambda: True)
+    monkeypatch.setattr(autopilot, "_online", lambda: False)
+    monkeypatch.setattr(autopilot, "cleanup", lambda: (_ for _ in ()).throw(AssertionError("ran while offline")))
+    assert autopilot.run() == 0
+    assert not (tmp_path / "autopilot_last.txt").exists()      # cycle not burned: next hourly wake retries
+    assert real_online(wait=0, hosts=("localhost",)) is True
+    assert real_online(wait=0, hosts=("no-such-host.invalid",)) is False

@@ -51,6 +51,23 @@ def _cycle_due() -> bool:
     return (datetime.now(timezone.utc) - last).total_seconds() >= every * 3600 - 300
 
 
+def _online(wait: float = 120.0, hosts: tuple[str, ...] = ("www.youtube.com", "api.anthropic.com")) -> bool:
+    """Waking from sleep (seen 16-19 Dec, Mac on battery) the Wi-Fi often isn't back yet, so every agent crashed on
+    DNS errors and the 3 h cycle was wasted. Wait for DNS up to `wait` seconds."""
+    import socket
+    import time
+    end = time.monotonic() + wait
+    while True:
+        try:
+            for h in hosts:
+                socket.getaddrinfo(h, 443)
+            return True
+        except OSError:
+            if time.monotonic() >= end:
+                return False
+            time.sleep(10)
+
+
 def _notify(msg: str) -> None:
     subprocess.run(["osascript", "-e", f'display notification "{msg}" with title "GTAuploads autopilot"'],
                    check=False)
@@ -67,6 +84,9 @@ def run() -> int:
         from .pipeline import process
 
         if not _cycle_due():
+            return 0
+        if not _online():
+            print("📡 No internet connection after waking: skipping; the cycle runs at the next hourly wake.")
             return 0
         (DATA / "autopilot_last.txt").write_text(datetime.now(timezone.utc).isoformat())
 
