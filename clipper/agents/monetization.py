@@ -23,6 +23,11 @@ from .guidance import brief
 REPORT = DATA / "monetization_report.md"
 BRIEF = DATA / "monetization_brief.json"
 LAST = DATA / "monetization_last.txt"
+HISTORY = DATA / "channel_history.jsonl"
+# YouTube Partner Program, Shorts path (support.google.com/youtube/answer/72851 and /13429240, checked 26 Dec 2026)
+LINES = {"fan funding (500 subs + 3M Shorts views / 90 d)": (500, 3_000_000),
+         "ad revenue (1,000 subs + 10M Shorts views / 90 d)": (1000, 10_000_000)}
+CAMPAIGN_RATE = 1.0   # USD per 1,000 views: median of paid clipping campaigns (Content Rewards, Sept-Nov 2026)
 
 SYSTEM = """You are the monetization lead of GTAuploads, a Spanish-language GTA 6 shorts channel on YouTube Shorts,
 TikTok and Instagram Reels that clips livestreams of the permitted Spanish streamers with their permission (vertical
@@ -79,9 +84,10 @@ SCHEMA = {
                            "message": {"type": "string"}},
             "required": ["to", "message"], "additionalProperties": False}},
         "revenue_ideas": {"type": "array", "items": {"type": "string"}},
+        "fastest_money": {"type": "string"},
     },
     "required": ["summary", "eligible_now", "progress", "risks", "owner_actions", "agent_feedback",
-                 "revenue_ideas"], "additionalProperties": False,
+                 "revenue_ideas", "fastest_money"], "additionalProperties": False,
 }
 
 
@@ -95,7 +101,11 @@ def research() -> dict:
         "what it pays for, specific risks for a channel of re-edited stream clips (reused/unoriginal content "
         "policies, how they are judged, what makes clips count as 'transformative'), how to apply, payout setup "
         "(AdSense, tax info), availability in Spain/UK. Also other income for a clips channel (sponsorships, "
-        "affiliate, revenue share with the creators). Cite sources."), BRIEF_SCHEMA, web=True, effort="medium")
+        "affiliate, revenue share with the creators). PAID CLIPPING CAMPAIGNS are a priority: marketplaces where "
+        "streamers, publishers or brands pay clippers per 1,000 views (Content Rewards/Whop and similar, Spanish "
+        "clipping agencies, any campaign for IlloJuan, Rubius, Auronplay, DaniRep, Peereira, GTA 6 or Rockstar): "
+        "current open campaigns, rate per 1k views, caps, which platforms count, whether clips must be new or "
+        "posted after joining, account requirements, payout method. Cite sources."), BRIEF_SCHEMA, web=True, effort="medium")
     BRIEF.write_text(json.dumps(r, ensure_ascii=False, indent=1))
     return r
 
@@ -142,11 +152,67 @@ def _metrics() -> dict:
     return out
 
 
+def _remember(metrics: dict) -> None:
+    yt = metrics.get("youtube") or {}
+    if "subscribers" in yt:
+        with HISTORY.open("a") as f:
+            f.write(json.dumps({"at": datetime.now(timezone.utc).isoformat(), "subs": yt["subscribers"],
+                                "views": yt["total_views"], "v90": yt["shorts_views_last_90_days"]}) + "\n")
+
+
+def pace(now: datetime | None = None) -> str:
+    """Pure Python: are we on course to get paid, and when? Measured rates from channel_history.jsonl (last
+    ~14 days), not guesses, so no agent can write an ETA the numbers don't support."""
+    now = now or datetime.now(timezone.utc)
+    try:
+        pts = [json.loads(x) for x in HISTORY.read_text().splitlines() if x.strip()]
+    except OSError:
+        pts = []
+    if not pts:
+        return "Pace: no channel history yet (first measurement this run)."
+    last = pts[-1]
+    t_last = datetime.fromisoformat(last["at"])
+
+    def rate(key: str) -> tuple[float, float] | None:
+        """(per day, over how many days) from the point closest to 14 days before the newest one."""
+        old = [p for p in pts[:-1] if p.get(key) is not None
+               and (t_last - datetime.fromisoformat(p["at"])).days >= 3]
+        if not old:
+            return None
+        b = min(old, key=lambda p: abs((t_last - datetime.fromisoformat(p["at"])).days - 14))
+        d = (t_last - datetime.fromisoformat(b["at"])).total_seconds() / 86400
+        return (last[key] - b[key]) / d, d
+    rs, rv = rate("subs"), rate("views")
+    if not (rs and rv):
+        return f"Pace: {last['subs']} subscribers, {last['v90']:,} Shorts views in 90 days (need 3+ days of history " \
+               "for a rate)."
+    (subs_day, ds), (views_day, dv) = rs, rv
+    days = max(ds, dv)
+    steady = views_day * 90
+    out = [f"Pace (subscribers over {ds:.0f} days, views over {dv:.0f} days): +{subs_day:.1f} subscribers/day, "
+           f"{views_day:,.0f} YouTube views/day. Now {last['subs']} subscribers, {last['v90']:,} Shorts views in "
+           f"the last 90 days; at this pace the 90-day total settles at ~{steady:,.0f}."]
+    for name, (subs, views) in LINES.items():
+        s_eta = ("reached" if last["subs"] >= subs else
+                 "never at this pace" if subs_day <= 0 else
+                 f"{(now + timedelta(days=(subs - last['subs']) / subs_day)):%d %b %Y}")
+        v_txt = ("reached" if last["v90"] >= views else
+                 f"NOT reachable at this pace: needs {views / 90:,.0f} views/day, we do {views_day:,.0f} "
+                 f"({views / 90 / max(1, views_day):.1f}x more)" if steady < views else "reachable at this pace")
+        out.append(f"- {name}: subscribers {s_eta}; views {v_txt}.")
+    out.append(f"- Paid clipping campaigns (no subscriber minimum): our {views_day:,.0f} views/day would be worth "
+               f"~${views_day / 1000 * CAMPAIGN_RATE * 30:,.0f}/month at the ${CAMPAIGN_RATE:.2f}/1k median rate, "
+               "if a campaign accepts our clips.")
+    return "\n".join(out)
+
+
 def run() -> int:
     if not BRIEF.exists() or (datetime.now().timestamp() - BRIEF.stat().st_mtime) > 7 * 86400:
         research()
     print("agent 8 · monetization: checking where we stand ...")
     metrics = _metrics()
+    _remember(metrics)
+    speed = pace()
     creators = [{"creator": c.display_name, "permission": c.permission.get("source"),
                  "terms": c.permission.get("terms") or "(not recorded: monetization allowed? unknown)"}
                 for c in load_creators()]
@@ -155,9 +221,13 @@ def run() -> int:
     r = llm.ask_json(SYSTEM + brief("monetization"), (
         f"Today: {datetime.now():%Y-%m-%d}.\n\n# Verified program rules (research brief)\n{BRIEF.read_text()[:9000]}"
         f"\n\n# Our numbers now\n{json.dumps(metrics, ensure_ascii=False, indent=1)}\n\n"
+        f"# Pace to each money line (computed, trust these numbers)\n{speed}\n\n"
         f"# Creator permissions on record\n{json.dumps(creators, ensure_ascii=False)}\n\n"
         f"# Performance (analyst)\n{analyst}\n\n# Your previous report\n{previous}\n\n"
-        "Tasks: summary (3-5 sentences); eligible_now (programs we can apply to today, else empty); progress "
+        "You are judged on the date of the FIRST euro earned. Tasks: fastest_money (the single quickest real path "
+        "to the first payment given the pace above, with expected money per month, what blocks it and the next "
+        "step; if a program can't be reached at this pace say so plainly and pick another path); "
+        "summary (3-5 sentences); eligible_now (programs we can apply to today, else empty); progress "
         "(every relevant requirement: current vs needed, gap, realistic ETA at current growth); risks (what could "
         "block or claw back monetization for this channel, most serious first); owner_actions (exact steps only "
         "the owner can do, in order, incl. confirming with the creators that monetized clips are OK); "
@@ -169,7 +239,8 @@ def run() -> int:
             conn.execute("INSERT INTO agent_feedback (from_agent, to_agent, kind, message) "
                          "VALUES ('monetization', ?, 'monetization', ?)", (f["to"], f["message"]))
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
-    lines = [f"# Monetization report · {stamp}", "", r["summary"], "",
+    lines = [f"# Monetization report · {stamp}", "", r["summary"], "", "## Fastest path to the first payment", "",
+             r["fastest_money"], "", "## Pace", "", speed, "",
              "## Eligible now", ""] + ([f"- ✅ {x}" for x in r["eligible_now"]] or ["- nothing yet"])
     lines += ["", "## Progress to each program", "", "| Platform | Program | Requirement | Now | Gap | ETA |",
               "|---|---|---|---|---|---|"]

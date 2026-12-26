@@ -193,3 +193,24 @@ def test_autopilot_waits_for_network_and_keeps_the_cycle(tmp_path, monkeypatch):
     assert not (tmp_path / "autopilot_last.txt").exists()      # cycle not burned: next hourly wake retries
     assert real_online(wait=0, hosts=("localhost",)) is True
     assert real_online(wait=0, hosts=("no-such-host.invalid",)) is False
+
+
+def test_money_pace_is_computed_not_guessed(tmp_path, monkeypatch):
+    import json as _json
+    from datetime import datetime, timezone
+    from clipper.agents import manager as mgr, monetization as mon
+    h = tmp_path / "h.jsonl"
+    h.write_text("\n".join(_json.dumps(x) for x in [
+        {"at": "2026-12-10T00:00:00+00:00", "subs": None, "views": 1_000_000, "v90": 1_000_000},
+        {"at": "2026-12-12T00:00:00+00:00", "subs": 200, "views": None, "v90": None},
+        {"at": "2026-12-26T00:00:00+00:00", "subs": 228, "views": 1_320_000, "v90": 1_320_000}]))
+    monkeypatch.setattr(mon, "HISTORY", h)
+    text = mon.pace(datetime(2026, 12, 26, tzinfo=timezone.utc))
+    assert "+2.0 subscribers/day" in text and "20,000 YouTube views/day" in text
+    assert "NOT reachable at this pace: needs 33,333 views/day" in text       # 3M line, honest
+    assert "~$600/month" in text                                            # paid campaigns at $1/1k
+    assert "11 May 2027" in text                                             # 500 subs at +2/day
+    assert "fastest_money" in mon.SCHEMA["required"]
+    assert "money milestone" in mgr.SYSTEM
+    h.write_text("")
+    assert "no channel history" in mon.pace()

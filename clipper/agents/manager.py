@@ -44,7 +44,11 @@ Rules for you:
 - You are judged on the SCOREBOARD (views at 48 h per platform, week over week). Start from it: which number
   moved, why (cite clips), and which agent change will move it next. Every week you set 1-3 measurable targets
   and next time you report hit/miss honestly and change course on a miss. Quality over quantity: a full queue
-  of mediocre clips is not success; a story cut mid-sentence is a quality incident."""
+  of mediocre clips is not success; a story cut mid-sentence is a quality incident.
+- The team's END GOAL is revenue: views only matter because they lead to the first payment. One of your targets
+  must ALWAYS be a money milestone, taken from the PACE section (e.g. views/day toward a program line, a paid
+  campaign joined, the first payout). If PACE says a program is not reachable at the current pace, do not
+  pretend it is: change the plan (volume, hits, another program) and say so."""
 
 SCHEMA = {
     "type": "object",
@@ -352,6 +356,7 @@ def run() -> int:
     prev_targets = TARGETS.read_text() if TARGETS.exists() else "(none yet: set the first ones)"
     r = llm.ask_json(SYSTEM + "\n\n" + guidance.permitted_text(), (
         f"Today: {datetime.now():%Y-%m-%d %H:%M}.\n\n# SCOREBOARD (start here)\n{kpi.scorecard()}\n\n"
+        f"# PACE TO MONEY (computed)\n{__import__('clipper.agents.monetization', fromlist=['pace']).pace()}\n\n"
         f"# Your targets from last time (grade each: hit / missed / too early)\n{prev_targets}\n\n"
         f"# The team and their current instructions\n{team}\n\n"
         f"# System state (read first)\n{_state()}\n\n"
